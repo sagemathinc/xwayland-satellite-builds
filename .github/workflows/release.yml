@@ -1,0 +1,135 @@
+name: Build release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPOSITORY: Supreeeme/xwayland-satellite
+  UPSTREAM_VERSION: "0.8.2"
+  UPSTREAM_COMMIT: 8d135d3b2854b30fd01ea6cd6c27e523dd50a839
+  RUST_VERSION: "1.93.1"
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libxcb-cursor-dev \
+            libxcb1-dev \
+            pkg-config
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Fetch pinned upstream source
+        run: |
+          git init source
+          git -C source remote add origin \
+            "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git -C source fetch --depth=1 origin "$UPSTREAM_COMMIT"
+          git -C source checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = "$UPSTREAM_COMMIT"
+
+      - name: Build and package
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git -C source show -s --format=%ct HEAD)"
+          cargo build --manifest-path source/Cargo.toml --locked --release
+
+          package="xwayland-satellite-v${UPSTREAM_VERSION}-linux-${ARCH}"
+          root="$PWD/dist/$package"
+          install -Dm755 source/target/release/xwayland-satellite \
+            "$root/bin/xwayland-satellite"
+          strip "$root/bin/xwayland-satellite"
+          install -Dm644 source/LICENSE \
+            "$root/share/licenses/xwayland-satellite/LICENSE"
+          cat > "$root/share/licenses/xwayland-satellite/SOURCE" <<EOF
+          Upstream: https://github.com/${UPSTREAM_REPOSITORY}
+          Version: ${UPSTREAM_VERSION}
+          Commit: ${UPSTREAM_COMMIT}
+          Source: https://github.com/${UPSTREAM_REPOSITORY}/archive/${UPSTREAM_COMMIT}.tar.gz
+          Toolchain: Rust ${RUST_VERSION} on Ubuntu 24.04 ${ARCH}
+          EOF
+          sed -i 's/^          //' \
+            "$root/share/licenses/xwayland-satellite/SOURCE"
+
+          "$root/bin/xwayland-satellite" -version
+          max_glibc="$({
+            objdump -T "$root/bin/xwayland-satellite" || true
+          } | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+          printf 'maximum glibc symbol: %s\n' "$max_glibc"
+          test "$(printf '%s\n' "$max_glibc" GLIBC_2.39 | sort -V | tail -1)" = \
+            GLIBC_2.39
+
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$SOURCE_DATE_EPOCH" -C dist -cJf "dist/$package.tar.xz" \
+            "$package"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xwayland-satellite-${{ matrix.arch }}
+          path: dist/*.tar.xz
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: xwayland-satellite-*
+          path: dist
+          merge-multiple: true
+
+      - name: Add source and checksums
+        run: |
+          curl -fL \
+            "https://github.com/${UPSTREAM_REPOSITORY}/archive/${UPSTREAM_COMMIT}.tar.gz" \
+            -o "dist/xwayland-satellite-v${UPSTREAM_VERSION}-source.tar.gz"
+          cd dist
+          sha256sum *.tar.xz *.tar.gz > SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: xwayland-satellite ${{ env.UPSTREAM_VERSION }} for CoCalc
+          body: |
+            Native Ubuntu 24.04 builds of upstream xwayland-satellite
+            `${{ env.UPSTREAM_VERSION }}` at commit `${{ env.UPSTREAM_COMMIT }}`.
+
+            The binary is MPL-2.0 licensed. Exact corresponding source and
+            checksums are attached.
+          files: |
+            dist/*.tar.xz
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true
